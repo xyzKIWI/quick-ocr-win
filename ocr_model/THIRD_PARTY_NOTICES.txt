@@ -1,0 +1,26 @@
+﻿QuickOCR 高精度引擎資料夾（ocr_model）— 第三方元件說明
+
+這個資料夾放在 QuickOCR.exe 旁邊時，QuickOCR 會自動改用高精度辨識；刪掉或改名就退回 Windows 內建辨識。
+所有檔案都在本機執行，沒有任何網路功能。
+
+檔案                    來源與授權
+---------------------   ------------------------------------------------------------
+det.onnx                PP-OCRv6 small 文字偵測模型（PaddleOCR，Baidu），Apache License 2.0
+                        取自 RapidOCR 3.10 發佈的 ONNX 版本（PP-OCRv6_det_small.onnx）
+                        【已修改】QuickOCR v1.4 用 ONNX Runtime 1.31.1 的靜態量化工具轉成 INT8
+                        （opset 11→17、逐通道、權重 7 位元 reduce_range、MinMax 校準），
+                        目的是加快速度；原始模型的權利仍屬原作者
+rec.onnx                PP-OCRv6 small 文字辨識模型（PaddleOCR，Baidu），Apache License 2.0
+                        取自 RapidOCR 3.10 發佈的 ONNX 版本（PP-OCRv6_rec_small.onnx）
+rec_dict.txt            上述辨識模型內建的字典（18,708 字），從模型的 metadata 原樣取出
+onnxruntime.dll         Microsoft ONNX Runtime 1.31.1（CPU 版），MIT License，微軟數位簽章
+msvcp140.dll 等 4 個     Microsoft Visual C++ 執行元件 14.50（onnxruntime.dll 需要），
+                        屬微軟允許隨程式散布的可轉散發檔案，微軟數位簽章
+
+授權全文在 licenses\ 資料夾：
+  onnxruntime_LICENSE.txt、onnxruntime_ThirdPartyNotices.txt
+  rapidocr_LICENSE.txt（Apache 2.0）、rapidocr_MODEL_LICENSES.md（模型來源與授權說明）
+
+SHA-256（2026-11-06 v1.4 打包時）：
+  det.onnx  0d8a1b43d8b1de90efd8b203bb03cada82eca4e25e49f98d65649e63120b354e（INT8 版；原版 090f04ab…94f）
+  rec.onnx  6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884

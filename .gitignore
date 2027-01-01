@@ -1,0 +1,10 @@
+# 執行檔與模型放在 Releases 的 QuickOCR.zip，不進 repo
+*.exe
+*.exe.config
+*.dll
+*.onnx
+ocr_model/rec_dict.txt
+config.ini
+*.log
+debug.txt
+.DS_Store

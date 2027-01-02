@@ -42,8 +42,8 @@ namespace QuickOCR
                     }
                     if (sel.Width < 2 || sel.Height < 2) return;
                     Bitmap crop = shot.Clone(sel, PixelFormat.Format32bppArgb);
-                    ClipImage.Set(crop);
-                    EditorForm.Open(crop, ocr, config, "已複製到剪貼簿");
+                    bool copied = ClipImage.Set(crop);
+                    EditorForm.Open(crop, ocr, config, copied ? "已複製到剪貼簿" : "複製失敗：請按「複製」重試");
                 }
             }
             catch (Exception ex) { Log.Error("Snap.StartRegion", ex); MessageBox.Show("截圖失敗：" + ex.Message, "QuickOCR"); }
@@ -74,9 +74,22 @@ namespace QuickOCR
                 return;
             }
             sel.Offset(vs.Location); // 換成螢幕座標
-            session = new ScrollSession(sel, ocr, config);
-            session.Finished += delegate { session = null; };
-            session.Start();
+            ScrollSession started = new ScrollSession(sel, ocr, config);
+            session = started;
+            started.Finished += delegate
+            {
+                if (object.ReferenceEquals(session, started)) session = null;
+            };
+            try
+            {
+                started.Start();
+            }
+            catch (Exception ex)
+            {
+                started.Abort();
+                Log.Error("ScrollSession.Start", ex);
+                MessageBox.Show("長截圖啟動失敗：" + ex.Message, "QuickOCR");
+            }
         }
 
         public void Cancel()
@@ -116,14 +129,33 @@ namespace QuickOCR
         public static Bitmap Grab(Rectangle r)
         {
             Bitmap bmp = new Bitmap(r.Width, r.Height, PixelFormat.Format32bppArgb);
-            using (Graphics g = Graphics.FromImage(bmp))
+            try
             {
-                IntPtr dst = g.GetHdc();
-                IntPtr src = SnapNative.GetDC(IntPtr.Zero);
-                try { SnapNative.BitBlt(dst, 0, 0, r.Width, r.Height, src, r.X, r.Y, SnapNative.SRCCOPY | SnapNative.CAPTUREBLT); }
-                finally { SnapNative.ReleaseDC(IntPtr.Zero, src); g.ReleaseHdc(dst); }
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    IntPtr dst = g.GetHdc();
+                    IntPtr src = IntPtr.Zero;
+                    try
+                    {
+                        src = SnapNative.GetDC(IntPtr.Zero);
+                        if (src == IntPtr.Zero)
+                            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                        if (!SnapNative.BitBlt(dst, 0, 0, r.Width, r.Height, src, r.X, r.Y, SnapNative.SRCCOPY | SnapNative.CAPTUREBLT))
+                            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                    }
+                    finally
+                    {
+                        if (src != IntPtr.Zero) SnapNative.ReleaseDC(IntPtr.Zero, src);
+                        g.ReleaseHdc(dst);
+                    }
+                }
+                return bmp;
             }
-            return bmp;
+            catch
+            {
+                bmp.Dispose();
+                throw;
+            }
         }
 
         public static Frame ToFrame(Bitmap bmp)
@@ -175,6 +207,7 @@ namespace QuickOCR
         const int NoChangeWaitMs = 600;   // 自動捲動：畫面沒變要等這麼久才算「到底了」
         const int EndAfterNoChange = 3;   // 自動捲動：連續幾次沒變化就當作到底
 
+        static readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
         readonly Rectangle area;          // 螢幕座標
         readonly OcrService ocr;
         readonly Config config;
@@ -238,7 +271,7 @@ namespace QuickOCR
             if (stitcher.FrameCount == 0)
             {
                 Report(stitcher.Add(f));
-                lastProcessTick = Environment.TickCount;
+                lastProcessTick = Clock.ElapsedMilliseconds;
             }
             return f;
         }
@@ -252,7 +285,7 @@ namespace QuickOCR
                 ulong print = ScreenGrab.Fingerprint(f);
                 bool settled = print == lastGrabPrint;
                 lastGrabPrint = print;
-                long now = Environment.TickCount;
+                long now = Clock.ElapsedMilliseconds;
 
                 if (auto)
                 {
@@ -330,7 +363,7 @@ namespace QuickOCR
         void Wheel()
         {
             SnapNative.WheelDown();
-            autoWheelTick = Environment.TickCount;
+            autoWheelTick = Clock.ElapsedMilliseconds;
             lastGrabPrint = 0; // 強制等到「送滾輪之後」的兩張相同畫面
         }
 
@@ -338,17 +371,30 @@ namespace QuickOCR
         {
             if (closed) return;
             closed = true;
-            timer.Stop(); timer.Dispose();
-            keys.Dispose();
-            foreach (Form b in borders) b.Close();
-            panel.Close();
-            if (keep && stitcher.FrameCount > 0)
+            try
             {
-                Bitmap bmp = ScreenGrab.ToBitmap(stitcher.Result());
-                ClipImage.Set(bmp);
-                EditorForm.Open(bmp, ocr, config, "長截圖已複製到剪貼簿（共 " + stitcher.FrameCount + " 張）");
+                if (timer != null) { timer.Stop(); timer.Dispose(); }
+                if (keys != null) keys.Dispose();
+                foreach (Form b in borders) b.Close();
+                if (panel != null) panel.Close();
+                if (keep && stitcher.FrameCount > 0)
+                {
+                    Bitmap bmp = ScreenGrab.ToBitmap(stitcher.Result());
+                    bool copied = ClipImage.Set(bmp);
+                    EditorForm.Open(bmp, ocr, config,
+                        copied ? "長截圖已複製到剪貼簿（共 " + stitcher.FrameCount + " 張）"
+                               : "複製失敗：請按「複製」重試（共 " + stitcher.FrameCount + " 張）");
+                }
             }
-            if (Finished != null) Finished(this, EventArgs.Empty);
+            catch (Exception ex)
+            {
+                Log.Error("ScrollSession.Finish", ex);
+                MessageBox.Show("長截圖結束失敗：" + ex.Message, "QuickOCR");
+            }
+            finally
+            {
+                if (Finished != null) Finished(this, EventArgs.Empty);
+            }
         }
     }
 
@@ -473,15 +519,13 @@ namespace QuickOCR
 
         public void SetAutoText(string text) { autoBtn.Text = text; }
 
-        // 預覽只畫最後一段（整張可能很長），縮小到預覽框寬度
+        // 預覽只畫最後一張畫面（避免每次 append 都重組整張長圖）
         public void SetPreview(ScrollStitcher st)
         {
-            Frame full = st.Result();
-            int showH = Math.Min(full.H, full.W * preview.Height / Math.Max(1, preview.Width) * 2);
-            int[] px = new int[full.W * showH];
-            Array.Copy(full.Px, (full.H - showH) * full.W, px, 0, px.Length);
+            Frame full = st.LastFrame;
+            if (full == null) return;
             Image old = preview.Image;
-            preview.Image = ScreenGrab.ToBitmap(new Frame(full.W, showH, px));
+            preview.Image = ScreenGrab.ToBitmap(full);
             if (old != null) old.Dispose();
         }
 
@@ -501,8 +545,19 @@ namespace QuickOCR
         public HotkeySink()
         {
             CreateHandle(new CreateParams());
-            Native.RegisterHotKey(Handle, 1, 0, (uint)Keys.Escape);
-            Native.RegisterHotKey(Handle, 2, 0, (uint)Keys.Enter);
+            if (!Native.RegisterHotKey(Handle, 1, Native.MOD_NOREPEAT, (uint)Keys.Escape))
+            {
+                int error = Marshal.GetLastWin32Error();
+                DestroyHandle();
+                throw new System.ComponentModel.Win32Exception(error);
+            }
+            if (!Native.RegisterHotKey(Handle, 2, Native.MOD_NOREPEAT, (uint)Keys.Enter))
+            {
+                int error = Marshal.GetLastWin32Error();
+                Native.UnregisterHotKey(Handle, 1);
+                DestroyHandle();
+                throw new System.ComponentModel.Win32Exception(error);
+            }
         }
 
         protected override void WndProc(ref Message m)
@@ -546,9 +601,9 @@ namespace QuickOCR
         const uint WDA_EXCLUDEFROMCAPTURE = 0x11;
         const uint INPUT_MOUSE = 0, MOUSEEVENTF_WHEEL = 0x0800;
 
-        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr GetDC(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hdc);
-        [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, int rop);
+        [DllImport("gdi32.dll", SetLastError = true)] public static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, int rop);
         [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
         [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint key, byte alpha, uint flags);
         [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);

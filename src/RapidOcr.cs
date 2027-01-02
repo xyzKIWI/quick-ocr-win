@@ -26,7 +26,7 @@ namespace QuickOCR
     // 函式表位置取自 onnxruntime_c_api.h（v1.22），ORT 保證只往後加、不改既有位置
     // （v1.4 用腳本從標頭重新數過一次，全部吻合）
     // ------------------------------------------------------------------
-    sealed class Ort
+    sealed class Ort : IDisposable
     {
         const int I_GetErrorMessage = 2, I_CreateEnv = 3, I_CreateSession = 7, I_Run = 9, I_CreateSessionOptions = 10,
             I_SetGraphOpt = 23, I_SetIntraOp = 24, I_SetInterOp = 25,
@@ -34,7 +34,7 @@ namespace QuickOCR
             I_CreateTensorWithData = 49, I_GetTensorMutableData = 51, I_GetDimensionsCount = 61, I_GetDimensions = 62,
             I_GetTensorTypeAndShape = 65, I_CreateCpuMemoryInfo = 69, I_AllocatorFree = 76, I_GetAllocatorWithDefaultOptions = 78,
             I_ReleaseEnv = 92, I_ReleaseStatus = 93, I_ReleaseMemoryInfo = 94, I_ReleaseSession = 95, I_ReleaseValue = 96,
-            I_ReleaseTensorTypeAndShapeInfo = 99, I_ReleaseSessionOptions = 100,
+            I_ReleaseRunOptions = 97, I_ReleaseTensorTypeAndShapeInfo = 99, I_ReleaseSessionOptions = 100,
             I_CreateRunOptions = 39, I_AddRunConfigEntry = 165;
         const uint RequestedApiVersion = 17; // 用到的函式都在 v1.17 以前就有
 
@@ -58,10 +58,13 @@ namespace QuickOCR
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern IntPtr LoadLibraryExW(string path, IntPtr reserved, uint flags);
+        [DllImport("kernel32.dll")]
+        static extern bool FreeLibrary(IntPtr module);
         [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
         static extern IntPtr GetProcAddress(IntPtr module, string name);
         const uint LOAD_WITH_ALTERED_SEARCH_PATH = 0x8; // 讓 onnxruntime.dll 先在自己的資料夾找 VC++ 執行元件
 
+        IntPtr module;
         IntPtr api;
         GetErrorMessageFn getErrorMessage;
         ReleaseFn releaseStatus;
@@ -73,25 +76,52 @@ namespace QuickOCR
 
         public Ort(string dllPath)
         {
-            IntPtr module = LoadLibraryExW(dllPath, IntPtr.Zero, LOAD_WITH_ALTERED_SEARCH_PATH);
+            module = LoadLibraryExW(dllPath, IntPtr.Zero, LOAD_WITH_ALTERED_SEARCH_PATH);
             if (module == IntPtr.Zero)
                 throw new Exception("載入 onnxruntime.dll 失敗（錯誤碼 " + Marshal.GetLastWin32Error() + "，可能缺 VC++ 執行元件）");
-            IntPtr baseFn = GetProcAddress(module, "OrtGetApiBase");
-            if (baseFn == IntPtr.Zero) throw new Exception("onnxruntime.dll 裡找不到 OrtGetApiBase");
-            IntPtr apiBase = Fn<GetApiBaseFn>(baseFn)();
-            GetApiFn getApi = Fn<GetApiFn>(Marshal.ReadIntPtr(apiBase, 0));
-            api = getApi(RequestedApiVersion);
-            if (api == IntPtr.Zero) throw new Exception("onnxruntime.dll 版本太舊");
-            getErrorMessage = Api<GetErrorMessageFn>(I_GetErrorMessage);
-            releaseStatus = Api<ReleaseFn>(I_ReleaseStatus);
+            try
+            {
+                IntPtr baseFn = GetProcAddress(module, "OrtGetApiBase");
+                if (baseFn == IntPtr.Zero) throw new Exception("onnxruntime.dll 裡找不到 OrtGetApiBase");
+                IntPtr apiBase = Fn<GetApiBaseFn>(baseFn)();
+                GetApiFn getApi = Fn<GetApiFn>(Marshal.ReadIntPtr(apiBase, 0));
+                api = getApi(RequestedApiVersion);
+                if (api == IntPtr.Zero) throw new Exception("onnxruntime.dll 版本太舊");
+                getErrorMessage = Api<GetErrorMessageFn>(I_GetErrorMessage);
+                releaseStatus = Api<ReleaseFn>(I_ReleaseStatus);
 
-            Check(Api<CreateEnvFn>(I_CreateEnv)(3 /* ERROR */, "QuickOCR", out Env));
-            Check(Api<CreateCpuMemInfoFn>(I_CreateCpuMemoryInfo)(0 /* OrtDeviceAllocator */, 0 /* OrtMemTypeDefault */, out CpuMemInfo));
-            Check(Api<OutPtrFn>(I_GetAllocatorWithDefaultOptions)(out Allocator));
-            // 記憶體池：一次推論裡的暫存區重複使用（4090 實測整頁快約 7%），
-            // 但每次推論結束就還給系統，閒置時不會一直佔著幾百 MB
-            Check(Api<OutPtrFn>(I_CreateRunOptions)(out runOptions));
-            Check(Api<AddConfigFn>(I_AddRunConfigEntry)(runOptions, "memory.enable_memory_arena_shrinkage", "cpu:0"));
+                Check(Api<CreateEnvFn>(I_CreateEnv)(3 /* ERROR */, "QuickOCR", out Env));
+                Check(Api<CreateCpuMemInfoFn>(I_CreateCpuMemoryInfo)(0 /* OrtDeviceAllocator */, 0 /* OrtMemTypeDefault */, out CpuMemInfo));
+                Check(Api<OutPtrFn>(I_GetAllocatorWithDefaultOptions)(out Allocator));
+                // 記憶體池：一次推論裡的暫存區重複使用（4090 實測整頁快約 7%），
+                // 但每次推論結束就還給系統，閒置時不會一直佔著幾百 MB
+                Check(Api<OutPtrFn>(I_CreateRunOptions)(out runOptions));
+                Check(Api<AddConfigFn>(I_AddRunConfigEntry)(runOptions, "memory.enable_memory_arena_shrinkage", "cpu:0"));
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public void ReleaseModel(OrtModel model)
+        {
+            if (model == null || model.Session == IntPtr.Zero) return;
+            Api<ReleaseFn>(I_ReleaseSession)(model.Session);
+            model.Session = IntPtr.Zero;
+        }
+
+        public void Dispose()
+        {
+            if (api != IntPtr.Zero)
+            {
+                if (runOptions != IntPtr.Zero) { Api<ReleaseFn>(I_ReleaseRunOptions)(runOptions); runOptions = IntPtr.Zero; }
+                if (CpuMemInfo != IntPtr.Zero) { Api<ReleaseFn>(I_ReleaseMemoryInfo)(CpuMemInfo); CpuMemInfo = IntPtr.Zero; }
+                if (Env != IntPtr.Zero) { Api<ReleaseFn>(I_ReleaseEnv)(Env); Env = IntPtr.Zero; }
+                api = IntPtr.Zero;
+            }
+            if (module != IntPtr.Zero) { FreeLibrary(module); module = IntPtr.Zero; }
         }
 
         static T Fn<T>(IntPtr p) where T : class { return (T)(object)Marshal.GetDelegateForFunctionPointer(p, typeof(T)); }
@@ -159,15 +189,25 @@ namespace QuickOCR
             return name;
         }
 
+        static IntPtr AllocUtf8(string text)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(text + "\0");
+            IntPtr p = Marshal.AllocHGlobal(bytes.Length);
+            Marshal.Copy(bytes, 0, p, bytes.Length);
+            return p;
+        }
+
         // 跑一次推論：輸入一個 float 張量，回傳輸出張量（呼叫端要 Release）
         public OrtOutput Run(OrtModel model, float[] input, long[] shape)
         {
             GCHandle pin = GCHandle.Alloc(input, GCHandleType.Pinned);
             IntPtr inValue = IntPtr.Zero;
-            IntPtr inName = Marshal.StringToHGlobalAnsi(model.InputName);
-            IntPtr outName = Marshal.StringToHGlobalAnsi(model.OutputName);
+            IntPtr inName = IntPtr.Zero;
+            IntPtr outName = IntPtr.Zero;
             try
             {
+                inName = AllocUtf8(model.InputName);
+                outName = AllocUtf8(model.OutputName);
                 Check(Api<CreateTensorFn>(I_CreateTensorWithData)(CpuMemInfo, pin.AddrOfPinnedObject(), new UIntPtr((ulong)input.Length * 4),
                     shape, new UIntPtr((ulong)shape.Length), 1 /* FLOAT */, out inValue));
                 IntPtr[] outputs = new IntPtr[1];
@@ -207,8 +247,8 @@ namespace QuickOCR
             finally
             {
                 if (inValue != IntPtr.Zero) Api<ReleaseFn>(I_ReleaseValue)(inValue);
-                Marshal.FreeHGlobal(inName);
-                Marshal.FreeHGlobal(outName);
+                if (inName != IntPtr.Zero) Marshal.FreeHGlobal(inName);
+                if (outName != IntPtr.Zero) Marshal.FreeHGlobal(outName);
                 pin.Free();
             }
         }
@@ -334,11 +374,21 @@ namespace QuickOCR
         public float Score;
     }
 
-    sealed class RapidEngine
+    sealed class RapidEngine : IDisposable
     {
+        readonly object runLock = new object();
         Ort ort;
         OrtModel det, rec;
         string[] chars; // 0＝blank、最後一個＝空白
+
+        public void Dispose()
+        {
+            if (ort == null) return;
+            ort.ReleaseModel(rec);
+            ort.ReleaseModel(det);
+            ort.Dispose();
+            ort = null;
+        }
 
         public string Info = "";
 
@@ -358,21 +408,29 @@ namespace QuickOCR
         {
             if (IntPtr.Size != 8) throw new Exception("需要 64 位元執行");
             RapidEngine e = new RapidEngine();
-            e.ort = new Ort(Path.Combine(dir, "onnxruntime.dll"));
-            e.det = e.ort.Load(Path.Combine(dir, "det.onnx"), threads);
-            e.rec = e.ort.Load(Path.Combine(dir, "rec.onnx"), threads);
-            string raw = Encoding.UTF8.GetString(File.ReadAllBytes(Path.Combine(dir, "rec_dict.txt")));
-            if (raw.Length > 0 && raw[0] == '\uFEFF') raw = raw.Substring(1);         // 被存成有 BOM
-            List<string> lines = new List<string>(raw.Split('\n'));
-            for (int i = 0; i < lines.Count; i++) lines[i] = lines[i].TrimEnd('\r');   // 被轉成 CRLF
-            if (lines.Count > 0 && lines[lines.Count - 1].Length == 0) lines.RemoveAt(lines.Count - 1);
-            string[] dict = lines.ToArray();
-            e.chars = new string[dict.Length + 2];
-            e.chars[0] = "";
-            Array.Copy(dict, 0, e.chars, 1, dict.Length);
-            e.chars[dict.Length + 1] = " ";
-            e.Info = "RapidOCR PP-OCRv6 small（" + threads + " 執行緒、字典 " + dict.Length + " 字）";
-            return e;
+            try
+            {
+                e.ort = new Ort(Path.Combine(dir, "onnxruntime.dll"));
+                e.det = e.ort.Load(Path.Combine(dir, "det.onnx"), threads);
+                e.rec = e.ort.Load(Path.Combine(dir, "rec.onnx"), threads);
+                string raw = Encoding.UTF8.GetString(File.ReadAllBytes(Path.Combine(dir, "rec_dict.txt")));
+                if (raw.Length > 0 && raw[0] == '\uFEFF') raw = raw.Substring(1);         // 被存成有 BOM
+                List<string> lines = new List<string>(raw.Split('\n'));
+                for (int i = 0; i < lines.Count; i++) lines[i] = lines[i].TrimEnd('\r');   // 被轉成 CRLF
+                if (lines.Count > 0 && lines[lines.Count - 1].Length == 0) lines.RemoveAt(lines.Count - 1);
+                string[] dict = lines.ToArray();
+                e.chars = new string[dict.Length + 2];
+                e.chars[0] = "";
+                Array.Copy(dict, 0, e.chars, 1, dict.Length);
+                e.chars[dict.Length + 1] = " ";
+                e.Info = "RapidOCR PP-OCRv6 small（" + threads + " 執行緒、字典 " + dict.Length + " 字）";
+                return e;
+            }
+            catch
+            {
+                e.Dispose();
+                throw;
+            }
         }
 
         // 辨識一張圖，回傳由上到下的文字行（同一行的多個片段用空白接起來）
@@ -399,13 +457,16 @@ namespace QuickOCR
                 img = img.PadVertical(pad);
             }
 
-            List<TextBox> boxes = Detect(img);
-            if (boxes.Count == 0) return new List<string>();
-            RecognizeBoxes(img, boxes);
+            lock (runLock)
+            {
+                List<TextBox> boxes = Detect(img);
+                if (boxes.Count == 0) return new List<string>();
+                RecognizeBoxes(img, boxes);
 
-            List<TextBox> kept = new List<TextBox>();
-            foreach (TextBox b in boxes) if (b.Score >= TextScore && b.Text.Trim().Length > 0) kept.Add(b);
-            return GroupLines(kept);
+                List<TextBox> kept = new List<TextBox>();
+                foreach (TextBox b in boxes) if (b.Score >= TextScore && b.Text.Trim().Length > 0) kept.Add(b);
+                return GroupLines(kept);
+            }
         }
 
         List<TextBox> Detect(BgrImage img)

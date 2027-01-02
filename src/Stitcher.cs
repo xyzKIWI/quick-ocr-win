@@ -42,6 +42,7 @@ namespace QuickOCR
         public int IgnoreLeft = 0, IgnoreRight = 24;
         public int MinOverlap = 24;          // 至少要重疊這麼多列才算接得上
         public int MaxHeight = 40000;        // 長圖高度上限（記憶體）
+        const long MaxPixels = 32L * 1024 * 1024; // 總像素上限（避免寬螢幕耗盡記憶體）
         public int PredictDy;                // 自動捲動時可給預估位移；0＝用上一次的位移
         public string LastDebug = "";        // 最後一次比對的最佳候選（除錯用，只有數字）
 
@@ -60,7 +61,9 @@ namespace QuickOCR
         readonly List<int[]> chunks = new List<int[]>();
         int appendedRows;
         int lastDy;
+        bool limitReached;
 
+        public Frame LastFrame { get { return last; } }
         public int FrameCount { get; private set; }
         public int Header { get { return header; } }
         public int Footer { get { return footer; } }
@@ -73,13 +76,21 @@ namespace QuickOCR
                 return (h - f) + appendedRows + f;
             }
         }
-        public bool Full { get { return TotalHeight >= MaxHeight; } }
+        public bool Full
+        {
+            get
+            {
+                return limitReached || TotalHeight >= MaxHeight || (long)w * TotalHeight >= MaxPixels;
+            }
+        }
 
         public StitchResult Add(Frame f)
         {
             StitchResult res = new StitchResult();
             if (first == null)
             {
+                if (f.W <= 0 || f.H <= 0 || f.H > MaxHeight || (long)f.W * f.H > MaxPixels)
+                    throw new ArgumentException("截圖範圍超過記憶體預算");
                 w = f.W; h = f.H;
                 first = f; last = f;
                 lastSig = CellSig.Of(f, IgnoreLeft, IgnoreRight);
@@ -106,20 +117,32 @@ namespace QuickOCR
             int top = header, bot = footer;
             if (top < 0)
             {
-                // 還沒定上下固定區：找頂端／底端「整列都沒動」的列；太大多半是巧合（例如整片空白），上限各 1/3
+                // 還沒定上下固定區：找頂端／底端「整列都沒動」的列；剩餘區域不足比對就不拼
                 top = 0;
                 while (top < h && RowStill(still, top)) top++;
                 bot = 0;
                 while (bot < h - top && RowStill(still, h - 1 - bot)) bot++;
-                top = Math.Min(top, h / 3);
-                bot = Math.Min(bot, h / 3);
+                if (h - top - bot <= MinOverlap)
+                {
+                    res.Status = StitchStatus.Lost;
+                    return res;
+                }
             }
 
             Match m = FindOffset(lastSig, cur, still, top, h - bot);
             if (m == null) { res.Status = StitchStatus.Lost; return res; }
             res.Score = m.Score; res.Ambiguous = m.Ambiguous; res.Approximate = m.Approximate;
+            if (m.Ambiguous) { res.Status = StitchStatus.Lost; return res; }
             if (m.Dy == 0) { res.Status = StitchStatus.NoChange; return res; }
             if (m.Dy < 0) { res.Status = StitchStatus.Backward; res.Dy = m.Dy; return res; }
+
+            long nextHeight = (long)TotalHeight + m.Dy;
+            if (nextHeight > MaxHeight || (long)w * nextHeight > MaxPixels)
+            {
+                limitReached = true;
+                res.Status = StitchStatus.NoChange;
+                return res;
+            }
 
             if (header < 0) { header = top; footer = bot; }
             int bodyBot = h - footer;

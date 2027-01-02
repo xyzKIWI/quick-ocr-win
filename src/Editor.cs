@@ -33,12 +33,24 @@ namespace QuickOCR
         float zoom = 1f;
         bool dragging;
         Point dragStart, dragNow; // 圖片座標
+        bool ocrRunning, editorClosed;
+        int imageRevision;
 
         public static void Open(Bitmap img, OcrService ocr, Config config, string message)
         {
-            EditorForm f = new EditorForm(img, ocr, config, message);
-            f.Show();
-            f.Activate();
+            EditorForm f = null;
+            try
+            {
+                f = new EditorForm(img, ocr, config, message);
+                f.Show();
+                f.Activate();
+            }
+            catch
+            {
+                try { if (f != null) f.Dispose(); }
+                finally { img.Dispose(); }
+                throw;
+            }
         }
 
         EditorForm(Bitmap img, OcrService ocr, Config config, string message)
@@ -145,13 +157,22 @@ namespace QuickOCR
         void PushUndo()
         {
             long bytes = (long)image.Width * image.Height * 4;
-            int max = (int)Math.Max(1, Math.Min(15, UndoBudget / Math.Max(1, bytes)));
-            undo.Add((Bitmap)image.Clone());
-            while (undo.Count > max) { undo[0].Dispose(); undo.RemoveAt(0); }
+            long used = 0;
+            foreach (Bitmap b in undo) used += (long)b.Width * b.Height * 4;
+            while (undo.Count > 0 && (undo.Count >= 15 || used + bytes > UndoBudget))
+            {
+                Bitmap old = undo[0];
+                used -= (long)old.Width * old.Height * 4;
+                undo.RemoveAt(0);
+                old.Dispose();
+            }
+            if (bytes <= UndoBudget)
+                undo.Add((Bitmap)image.Clone());
         }
 
         void Replace(Bitmap next)
         {
+            imageRevision++;
             Bitmap old = image;
             image = next;
             old.Dispose();
@@ -160,6 +181,7 @@ namespace QuickOCR
 
         void Edited(string what)
         {
+            imageRevision++;
             canvas.Invalidate();
             Copy(what + "，剪貼簿已更新");
         }
@@ -183,8 +205,11 @@ namespace QuickOCR
                 using (Pen p = new Pen(Ink, ArrowWidth()))
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
-                    p.CustomEndCap = new AdjustableArrowCap(4f, 4f);
-                    g.DrawLine(p, a, b);
+                    using (AdjustableArrowCap cap = new AdjustableArrowCap(4f, 4f))
+                    {
+                        p.CustomEndCap = cap;
+                        g.DrawLine(p, a, b);
+                    }
                 }
                 Edited("已畫箭頭");
                 return;
@@ -271,24 +296,45 @@ namespace QuickOCR
 
         void ResizeDialog()
         {
+            const long MaxEditPixels = 32L * 1024 * 1024;
             int pct = ResizePrompt.Ask(this, image.Width, image.Height);
             if (pct <= 0 || pct == 100) return;
-            int nw = Math.Max(1, image.Width * pct / 100), nh = Math.Max(1, image.Height * pct / 100);
-            PushUndo();
-            Bitmap next = new Bitmap(nw, nh, PixelFormat.Format32bppArgb);
-            using (Graphics g = Graphics.FromImage(next))
+            long nw64 = Math.Max(1L, (long)image.Width * pct / 100);
+            long nh64 = Math.Max(1L, (long)image.Height * pct / 100);
+            if (nw64 > int.MaxValue || nh64 > int.MaxValue || nw64 > MaxEditPixels / nh64)
             {
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.CompositingQuality = CompositingQuality.HighQuality;
-                using (ImageAttributes ia = new ImageAttributes())
-                {
-                    ia.SetWrapMode(WrapMode.TileFlipXY); // 邊緣不會出現半透明黑邊
-                    g.DrawImage(image, new Rectangle(0, 0, nw, nh), 0, 0, image.Width, image.Height, GraphicsUnit.Pixel, ia);
-                }
+                MessageBox.Show(this, "調整後圖片太大，請降低比例。", "QuickOCR");
+                return;
             }
-            Replace(next);
-            Edited("已調整為 " + pct + "%");
+            Bitmap next = null;
+            try
+            {
+                next = new Bitmap((int)nw64, (int)nh64, PixelFormat.Format32bppArgb);
+                using (Graphics g = Graphics.FromImage(next))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+                    using (ImageAttributes ia = new ImageAttributes())
+                    {
+                        ia.SetWrapMode(WrapMode.TileFlipXY); // 邊緣不會出現半透明黑邊
+                        g.DrawImage(image, new Rectangle(0, 0, next.Width, next.Height), 0, 0, image.Width, image.Height, GraphicsUnit.Pixel, ia);
+                    }
+                }
+                PushUndo();
+                Bitmap committed = next;
+                next = null;
+                Replace(committed);
+                Edited("已調整為 " + pct + "%");
+            }
+            catch (OutOfMemoryException)
+            {
+                UpdateUi("記憶體不足，未完成調整");
+            }
+            finally
+            {
+                if (next != null) next.Dispose();
+            }
         }
 
         // ---------- 輸出 ----------
@@ -312,13 +358,22 @@ namespace QuickOCR
 
         async void RunOcr()
         {
+            if (ocrRunning || editorClosed || IsDisposed || Disposing) return;
             if (!ocr.HasAny) { MessageBox.Show(this, "這台電腦沒有可用的辨識語言（點右下角圖示 →「辨識語言檢查」）", "QuickOCR"); return; }
+            ocrRunning = true;
             ocrBtn.Enabled = false;
+            int revision = imageRevision;
             UpdateUi("辨識中…");
             try
             {
                 string text;
                 using (Bitmap copy = (Bitmap)image.Clone()) text = await ocr.RecognizeAsync(copy, true, config.Scale);
+                if (editorClosed || IsDisposed || Disposing) return;
+                if (revision != imageRevision)
+                {
+                    UpdateUi("圖片已變更，已捨棄舊辨識結果");
+                    return;
+                }
                 if (string.IsNullOrEmpty(text) || text.Trim().Length == 0) UpdateUi("沒有辨識到文字");
                 else if (MainForm.SetClipboard(text)) UpdateUi("文字已複製到剪貼簿（" + text.Split('\n').Length + " 行）");
                 else UpdateUi("複製失敗：剪貼簿被其他程式鎖住");
@@ -326,9 +381,15 @@ namespace QuickOCR
             catch (Exception ex)
             {
                 Log.Error("Editor.RunOcr", ex);
-                UpdateUi("辨識失敗：" + ex.Message);
+                if (!editorClosed && !IsDisposed && !Disposing)
+                    UpdateUi("辨識失敗：" + ex.Message);
             }
-            finally { ocrBtn.Enabled = true; }
+            finally
+            {
+                ocrRunning = false;
+                if (!editorClosed && !IsDisposed && !Disposing)
+                    ocrBtn.Enabled = true;
+            }
         }
 
         // ---------- 鍵盤 ----------
@@ -359,6 +420,7 @@ namespace QuickOCR
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            editorClosed = true;
             foreach (Bitmap b in undo) b.Dispose();
             undo.Clear();
             image.Dispose();
@@ -403,8 +465,9 @@ namespace QuickOCR
                 if (f.tool == EditTool.Arrow)
                 {
                     using (Pen p = new Pen(Ink, Math.Max(2f, f.ArrowWidth() * f.zoom)))
+                    using (AdjustableArrowCap cap = new AdjustableArrowCap(4f, 4f))
                     {
-                        p.CustomEndCap = new AdjustableArrowCap(4f, 4f);
+                        p.CustomEndCap = cap;
                         g.DrawLine(p, a, b);
                     }
                     return;

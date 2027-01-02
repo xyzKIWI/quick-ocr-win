@@ -1424,11 +1424,27 @@ namespace QuickOCR
                 Log.Error("Config.Load", ex); // 讀不到就用預設值
             }
             bool migrated = false;
+            bool allOld = true;
             for (int i = 0; i < OldDefaultHotkeys.Length; i++)
             {
-                if (string.Equals(c.Hotkeys[i].Replace(" ", ""), OldDefaultHotkeys[i], StringComparison.OrdinalIgnoreCase))
+                if (!string.Equals(c.Hotkeys[i].Replace(" ", ""), OldDefaultHotkeys[i], StringComparison.OrdinalIgnoreCase))
+                    allOld = false;
+            }
+            if (allOld)
+            {
+                string[] candidate = (string[])c.Hotkeys.Clone();
+                Array.Copy(DefaultHotkeys, candidate, OldDefaultHotkeys.Length);
+                HashSet<string> seenCombos = new HashSet<string>();
+                bool valid = true;
+                foreach (string combo in candidate)
                 {
-                    c.Hotkeys[i] = DefaultHotkeys[i];
+                    uint mods, vk;
+                    if (!Hotkey.TryParse(combo, out mods, out vk) || !seenCombos.Add(mods.ToString() + ":" + vk.ToString()))
+                        valid = false;
+                }
+                if (valid)
+                {
+                    c.Hotkeys = candidate;
                     migrated = true;
                 }
             }

@@ -1,4 +1,4 @@
-# QuickOCR v1.6 — 框選螢幕文字直接貼進病歷＋截圖、滾動長截圖、圖片編輯
+# QuickOCR v1.6.1 — 框選螢幕文字直接貼進病歷＋截圖、滾動長截圖、圖片編輯
 
 **下載**：[QuickOCR.zip](https://github.com/xyzKIWI/quick-ocr-win/releases/latest/download/QuickOCR.zip)（Windows 10／11，約 27 MB，含執行檔與辨識模型）｜[使用說明網頁](https://er.kiwi-ai.uk/quick-ocr-win.html)
 
@@ -103,7 +103,7 @@
 - 框整頁比框幾行慢很多；只框需要的那幾行最快
 - 從 v1.3 升級時，舊的 `config.ini` 裡是 `rapid_threads=4`：把 `config.ini` 刪掉讓它重新產生，或手動改成 `auto`
 - 從 v1.5 升級時，設定檔會自動補上 `hotkey_snap`、`hotkey_scroll` 兩行（`Alt+Shift+5`／`6`），啟動提示會說一聲
-- 從 v1.4 以前升級時，設定檔裡還是舊預設（`Ctrl+Alt+Q/W/A/Z`）的快捷鍵會**自動換成** `Alt+Shift+1～4`，啟動提示會說一聲；自己改過的不會動
+- 從 v1.4 以前升級時，設定檔裡四個快捷鍵**全部**還是舊預設（`Ctrl+Alt+Q/W/A/Z`）且新預設不衝突時，才會整組自動換成 `Alt+Shift+1～4`，啟動提示會說一聲；混合或自己改過的不會動
 - Windows 內建引擎遇到小字很不準；只剩它可用時，請在**病歷系統或瀏覽器裡**把字放大（Ctrl＋滑鼠滾輪）再框
 - 不會開機自動啟動；要的話把 `QuickOCR.exe` 的捷徑放進「啟動」資料夾（Win+R 輸入 `shell:startup`）
 - 遠端桌面／Citrix 開**全螢幕**時，快捷鍵可能被遠端程式攔走而沒反應：改成雙擊右下角圖示，或把遠端桌面改成視窗模式
@@ -136,6 +136,13 @@
 ## 從原始碼編譯
 
 這個 repo 只放原始碼，不含執行檔與模型。先下載 Releases 的 `QuickOCR.zip` 解壓縮，把 `src\` 換成修改後的版本，執行 `Build.bat`（用 Windows 內建的 .NET Framework 編譯器，不用另外安裝）。
+
+## v1.6.1 更新
+
+- 編輯器：防止 OCR 辨識期間修改圖片或關閉視窗後，舊結果覆蓋已遮蔽的剪貼簿或存取已釋放圖片；`Open()` 失敗會釋放圖片；箭頭端點資源補 `using` 釋放
+- 記憶體：修正 `UndoBudget` 未累計舊快照實際大小；調整大小與長截圖加入 32M 像素上限與記憶體不足處理；長截圖預覽改用最後一張畫面，不再每次重組整張
+- 長截圖：修正啟動／結束例外可能讓狀態卡在 Busy、`Environment.TickCount` 跨正負界線計時失效、固定頁尾超過 1/3 被截短錯位、重複內容倒捲誤拼，並補上 `BitBlt`／`GetDC` 與 Esc／Enter 註冊失敗檢查
+- 設定與引擎：舊預設快捷鍵改為四鍵全符合且無衝突才整組遷移；RapidOCR 改以 UTF-8 傳遞 tensor 名稱、補 `IDisposable` 避免載入一半漏資源、辨識流程加 `lock`
 
 ## 授權與免責
 
